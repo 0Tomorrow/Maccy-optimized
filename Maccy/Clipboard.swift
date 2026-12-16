@@ -86,28 +86,31 @@ class Clipboard {
     guard let item else { return }
 
     pasteboard.clearContents()
-    var contents = item.contents
 
-    if removeFormatting {
-      contents = clearFormatting(contents)
-    }
+    Storage.shared.withDetachedItem(item) { fullItem in
+      var contents = fullItem.contents
 
-    for content in contents {
-      guard content.type != NSPasteboard.PasteboardType.fileURL.rawValue else { continue }
-      pasteboard.setData(content.value, forType: NSPasteboard.PasteboardType(content.type))
-    }
+      if removeFormatting {
+        contents = clearFormatting(contents)
+      }
 
-    // Use writeObjects for file URLs so that multiple files that are copied actually work.
-    // Only do this for file URLs because it causes an issue with some other data types (like formatted text)
-    // where the item is pasted more than once.
-    let fileURLItems: [NSPasteboardItem] = contents.compactMap { item in
-      guard item.type == NSPasteboard.PasteboardType.fileURL.rawValue else { return nil }
-      guard let value = item.value else { return nil }
-      let pasteItem = NSPasteboardItem()
-      pasteItem.setData(value, forType: NSPasteboard.PasteboardType(item.type))
-      return pasteItem
+      for content in contents {
+        guard content.type != NSPasteboard.PasteboardType.fileURL.rawValue else { continue }
+        pasteboard.setData(content.value, forType: NSPasteboard.PasteboardType(content.type))
+      }
+
+      // Use writeObjects for file URLs so that multiple files that are copied actually work.
+      // Only do this for file URLs because it causes an issue with some other data types (like formatted text)
+      // where the item is pasted more than once.
+      let fileURLItems: [NSPasteboardItem] = contents.compactMap { item in
+        guard item.type == NSPasteboard.PasteboardType.fileURL.rawValue else { return nil }
+        guard let value = item.value else { return nil }
+        let pasteItem = NSPasteboardItem()
+        pasteItem.setData(value, forType: NSPasteboard.PasteboardType(item.type))
+        return pasteItem
+      }
+      pasteboard.writeObjects(fileURLItems)
     }
-    pasteboard.writeObjects(fileURLItems)
 
     pasteboard.setString("", forType: .fromMaccy)
     pasteboard.setString(item.application ?? "", forType: .source)
@@ -217,7 +220,24 @@ class Clipboard {
         types = types.subtracting([.microsoftLinkSource, .microsoftObjectLink, .pdf])
       }
 
+      // Skip bulky Finder icon blobs when copying files.
+      if types.contains(.fileURL) {
+        types.remove(.icns)
+      }
+
+      // Drop redundant uncompressed TIFF when a compressed image representation is already present.
+      let hasCompressedImage = !types.isDisjoint(with: [.png, .jpeg, .heic])
+      if hasCompressedImage && types.contains(.tiff) {
+        types.remove(.tiff)
+      }
+
       types.forEach { type in
+        if type == .tiff && !hasCompressedImage && enabledTypes.contains(.png),
+           let tiffData = item.data(forType: .tiff),
+           let pngData = NSImage.compressTIFFToPNG(tiffData) {
+          contents.append(HistoryItemContent(type: NSPasteboard.PasteboardType.png.rawValue, value: pngData))
+          return
+        }
         contents.append(HistoryItemContent(type: type.rawValue, value: item.data(forType: type)))
       }
     })
@@ -234,7 +254,11 @@ class Clipboard {
     }
 
     historyItem.application = sourceApp?.bundleIdentifier
-    historyItem.title = historyItem.generateTitle()
+    if #available(macOS 15.0, *), !Storage.shared.isInMemory {
+      historyItem.title = historyItem.generateTitleSync().title
+    } else {
+      historyItem.title = historyItem.generateTitle()
+    }
 
     onNewCopyHooks.forEach({ $0(historyItem) })
   }

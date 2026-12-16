@@ -114,7 +114,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       contentRect: NSRect(origin: .zero, size: Defaults[.windowSize]),
       identifier: Bundle.main.bundleIdentifier ?? "org.p0deje.Maccy",
       statusBarButton: statusItem.button,
-      onClose: { AppState.shared.popup.reset() }
+      onClose: {
+        AppState.shared.popup.reset()
+        AppState.shared.history.releaseTransientCaches()
+      }
     ) {
       ContentView()
     }
@@ -171,6 +174,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     ensureMigration(key: "2026-09-15-remove-unpersistable-contents") {
       _ = try? Storage.shared.removeUnpersistableContents()
+    }
+
+    ensureMigration(key: "2026-12-16-compress-tiff-to-png") {
+      _ = try? Storage.shared.compressLargeTIFFContents()
     }
 
     // The following defaults are not used in Maccy 2.x

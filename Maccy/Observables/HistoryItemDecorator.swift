@@ -1,4 +1,4 @@
-import AppKit.NSWorkspace
+import AppKit
 import Defaults
 import Foundation
 import Observation
@@ -28,7 +28,7 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
   var shortcuts: [KeyShortcut] = []
 
   var application: String? {
-    if item.universalClipboard {
+    if isUniversalClipboard {
       return "iCloud"
     }
 
@@ -41,21 +41,67 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
     return url.deletingPathExtension().lastPathComponent
   }
 
-  var hasImage: Bool { item.image != nil }
-  var hasFileURLs: Bool { !item.fileURLs.isEmpty }
-  var hasPlainText: Bool { item.text != nil }
-  var hasRichText: Bool { item.rtf != nil || item.html != nil }
+  let hasImage: Bool
+  let isUniversalClipboard: Bool
+
+  var hasFileURLs: Bool {
+    Storage.shared.withDetachedItem(item) { !$0.fileURLs.isEmpty }
+  }
+  var hasPlainText: Bool {
+    Storage.shared.withDetachedItem(item) { $0.text != nil }
+  }
+  var hasRichText: Bool {
+    Storage.shared.withDetachedItem(item) { $0.rtf != nil || $0.html != nil }
+  }
 
   var previewImageGenerationTask: Task<(), Error>?
   var thumbnailImageGenerationTask: Task<(), Error>?
   var previewImage: NSImage?
-  private(set) var previewText = SizedString("")
   var thumbnailImage: NSImage?
   var applicationImage: ApplicationImage
 
+  private var contentRevision: Int = 0
+
   @ObservationIgnored
-  private(set) lazy var imageSize: String? = item.imageData.map {
-    ByteCountFormatter.string(fromByteCount: Int64($0.count), countStyle: .file)
+  private var cachedPreviewText: SizedString?
+
+  var previewText: SizedString {
+    _ = contentRevision
+    if let cachedPreviewText {
+      return cachedPreviewText
+    }
+
+    let loaded = Storage.shared.withDetachedItem(item) { detachedItem in
+      SizedString(detachedItem.previewableText, maxParagraphBytes: Self.previewMaxParagraphSize)
+    }
+    cachedPreviewText = loaded
+    return loaded
+  }
+
+  @ObservationIgnored
+  private var cachedImagePixelSize: NSSize?
+
+  @ObservationIgnored
+  private var cachedImageByteCount: Int?
+
+  var imagePixelSize: NSSize? {
+    guard hasImage else { return nil }
+    if let cachedImagePixelSize {
+      return cachedImagePixelSize
+    }
+
+    loadImageMetadata()
+    return cachedImagePixelSize
+  }
+
+  var imageSize: String? {
+    guard hasImage else { return nil }
+    if cachedImageByteCount == nil {
+      loadImageMetadata()
+    }
+    return cachedImageByteCount.map {
+      ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)
+    }
   }
 
   // 10k characters seems to be more than enough on large displays
@@ -83,8 +129,7 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
   // Describe the complete item independently of its potentially truncated visual content.
   var accessibilityLabel: String {
     var parts: [String] = []
-    if hasImage, let image = item.image {
-      let size = image.pixelSize
+    if hasImage, let size = cachedImagePixelSize {
       parts.append(
         String(
           format: NSLocalizedString("history_item_image_accessibility_label_no_app", comment: ""),
@@ -113,20 +158,39 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
     return parts.joined(separator: ", ")
   }
 
-  init(_ item: HistoryItem, shortcuts: [KeyShortcut] = []) {
+  init(
+    _ item: HistoryItem,
+    shortcuts: [KeyShortcut] = [],
+    hasImage: Bool? = nil,
+    isUniversalClipboard: Bool? = nil
+  ) {
     self.item = item
     self.shortcuts = shortcuts
     self.title = item.title
-    self.applicationImage = ApplicationImageCache.shared.getImage(item: item)
+
+    if let hasImage, let isUniversalClipboard {
+      self.hasImage = hasImage
+      self.isUniversalClipboard = isUniversalClipboard
+    } else {
+      let flags = Storage.shared.withDetachedItem(item) { detachedItem in
+        (hasImage: detachedItem.hasImageContent, isUniversal: detachedItem.universalClipboard)
+      }
+      self.hasImage = hasImage ?? flags.hasImage
+      self.isUniversalClipboard = isUniversalClipboard ?? flags.isUniversal
+    }
+
+    self.applicationImage = ApplicationImageCache.shared.getImage(
+      item: item,
+      isUniversalClipboard: self.isUniversalClipboard
+    )
 
     synchronizeItemPin()
     synchronizeItemTitle()
-    synchronizeItemText()
   }
 
   @MainActor
   func ensureThumbnailImage() {
-    guard item.image != nil else {
+    guard hasImage else {
       return
     }
     guard thumbnailImage == nil else {
@@ -142,7 +206,7 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
 
   @MainActor
   func ensurePreviewImage() {
-    guard item.image != nil else {
+    guard hasImage else {
       return
     }
     guard previewImage == nil else {
@@ -170,6 +234,8 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
   func cleanupImages() {
     thumbnailImageGenerationTask?.cancel()
     previewImageGenerationTask?.cancel()
+    thumbnailImageGenerationTask = nil
+    previewImageGenerationTask = nil
     thumbnailImage?.recache()
     previewImage?.recache()
     thumbnailImage = nil
@@ -178,19 +244,83 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
   }
 
   @MainActor
-  private func generateThumbnailImage() {
-    guard let image = item.image else {
-      return
+  func releaseTransientCaches() {
+    cleanupImages()
+    cachedPreviewText = nil
+  }
+
+  @MainActor
+  func invalidateContentCache() {
+    cachedPreviewText = nil
+    cachedImagePixelSize = nil
+    cachedImageByteCount = nil
+    contentRevision += 1
+  }
+
+  private func loadImageMetadata() {
+    let metadata: (pixelSize: NSSize?, byteCount: Int?) =
+      Storage.shared.withDetachedItem(item) { detachedItem in
+        guard let data = detachedItem.imageData else {
+          return (nil, nil)
+        }
+        let pixelSize = NSImage.pixelSize(from: data) ?? NSImage(data: data)?.pixelSize
+        return (pixelSize, data.count)
+      }
+
+    if let pixelSize = metadata.pixelSize {
+      cachedImagePixelSize = pixelSize
     }
-    thumbnailImage = image.resized(to: HistoryItemDecorator.thumbnailImageSize)
+    if let byteCount = metadata.byteCount {
+      cachedImageByteCount = byteCount
+    }
+  }
+
+  @MainActor
+  private func generateThumbnailImage() {
+    guard hasImage else { return }
+    let result: (image: NSImage?, pixelSize: NSSize?, byteCount: Int?) =
+      Storage.shared.withDetachedItem(item) { detachedItem in
+        guard let data = detachedItem.imageData,
+              let decoded = NSImage(data: data) else {
+          return (nil, nil, nil)
+        }
+        let pixelSize = NSImage.pixelSize(from: data) ?? decoded.pixelSize
+        let resized = decoded.resized(to: HistoryItemDecorator.thumbnailImageSize)
+        return (resized, pixelSize, data.count)
+      }
+
+    if let pixelSize = result.pixelSize {
+      cachedImagePixelSize = pixelSize
+    }
+    if let byteCount = result.byteCount {
+      cachedImageByteCount = byteCount
+    }
+    thumbnailImage = result.image
+    thumbnailImageGenerationTask = nil
   }
 
   @MainActor
   private func generatePreviewImage() {
-    guard let image = item.image else {
-      return
+    guard hasImage else { return }
+    let result: (image: NSImage?, pixelSize: NSSize?, byteCount: Int?) =
+      Storage.shared.withDetachedItem(item) { detachedItem in
+        guard let data = detachedItem.imageData,
+              let decoded = NSImage(data: data) else {
+          return (nil, nil, nil)
+        }
+        let pixelSize = NSImage.pixelSize(from: data) ?? decoded.pixelSize
+        let resized = decoded.resized(to: HistoryItemDecorator.previewImageSize)
+        return (resized, pixelSize, data.count)
+      }
+
+    if let pixelSize = result.pixelSize {
+      cachedImagePixelSize = pixelSize
     }
-    previewImage = image.resized(to: HistoryItemDecorator.previewImageSize)
+    if let byteCount = result.byteCount {
+      cachedImageByteCount = byteCount
+    }
+    previewImage = result.image
+    previewImageGenerationTask = nil
   }
 
   @MainActor
@@ -250,16 +380,6 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
         guard let self else { return }
         self.title = self.item.title
         self.synchronizeItemTitle()
-      }
-    }
-  }
-
-  private func synchronizeItemText() {
-    previewText = withObservationTracking {
-      SizedString(item.previewableText, maxParagraphBytes: Self.previewMaxParagraphSize)
-    } onChange: { [weak self] in
-      DispatchQueue.main.async { [weak self] in
-        self?.synchronizeItemText()
       }
     }
   }

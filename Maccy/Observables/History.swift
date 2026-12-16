@@ -124,9 +124,15 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
 
   @MainActor
   func load() async throws {
-    let descriptor = FetchDescriptor<HistoryItem>()
-    let results = try Storage.shared.context.fetch(descriptor)
-    let decorators = sorter.sort(results).map { HistoryItemDecorator($0) }
+    let results = try Storage.shared.fetchLightweightItems()
+    let flags = Storage.shared.fetchItemMetadataFlags()
+    let decorators = sorter.sort(results).map { item in
+      HistoryItemDecorator(
+        item,
+        hasImage: flags.imageItemIDs.contains(item.persistentModelID),
+        isUniversalClipboard: flags.universalClipboardItemIDs.contains(item.persistentModelID)
+      )
+    }
     pinManager.load(from: decorators)
     allUnpinnedItems = decorators.filter(\.isUnpinned)
     filteredPinnedItems = allPinnedItems
@@ -138,6 +144,16 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     // Ensure that panel size is proper *after* loading all items.
     Task {
       AppState.shared.popup.needsResize = true
+    }
+  }
+
+  @MainActor
+  func releaseTransientCaches() {
+    for item in allPinnedItems {
+      item.releaseTransientCaches()
+    }
+    for item in allUnpinnedItems {
+      item.releaseTransientCaches()
     }
   }
 
@@ -159,6 +175,15 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   @discardableResult
   @MainActor
   func add(_ item: HistoryItem) -> HistoryItemDecorator {
+    let itemHasImage = item.hasImageContent
+    let itemIsUniversal = item.universalClipboard
+
+    // Production macOS 15+ path for brand-new unsaved items from Clipboard:
+    // keep `Storage.shared.context` completely free of hydrated `HistoryItemContent` blobs.
+    if #available(macOS 15.0, *), !Storage.shared.isInMemory, item.modelContext == nil {
+      return addDetached(item, hasImage: itemHasImage, isUniversalClipboard: itemIsUniversal)
+    }
+
     if #available(macOS 15.0, *) {
       try? History.shared.insertIntoStorage(item)
     } else {
@@ -167,7 +192,7 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     }
 
     var replacedPinnedItem: HistoryItemDecorator?
-    if let existingHistoryItem = findSimilarItem(item) {
+    if let existingHistoryItem = findSimilarItem(item, hasImage: itemHasImage) {
       if isModified(item) == nil {
         transferContents(from: existingHistoryItem, to: item)
       }
@@ -201,14 +226,127 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
 
     let itemDecorator: HistoryItemDecorator
     if let pin = item.pin {
-      itemDecorator = HistoryItemDecorator(item, shortcuts: KeyShortcut.create(character: pin))
+      itemDecorator = HistoryItemDecorator(
+        item,
+        shortcuts: KeyShortcut.create(character: pin),
+        hasImage: itemHasImage,
+        isUniversalClipboard: itemIsUniversal
+      )
       if let replacedPinnedItem {
         pinManager.replace(replacedPinnedItem, with: itemDecorator)
       } else {
         pinManager.add(itemDecorator)
       }
     } else {
-      itemDecorator = HistoryItemDecorator(item)
+      itemDecorator = HistoryItemDecorator(
+        item,
+        hasImage: itemHasImage,
+        isUniversalClipboard: itemIsUniversal
+      )
+      insertUnpinned(itemDecorator)
+    }
+
+    if searchQuery.isEmpty {
+      updateUnpinnedShortcuts()
+    } else {
+      updateSearchResults()
+    }
+    AppState.shared.popup.needsResize = true
+    return itemDecorator
+  }
+
+  @MainActor
+  private func addDetached(
+    _ item: HistoryItem,
+    hasImage itemHasImage: Bool,
+    isUniversalClipboard itemIsUniversal: Bool
+  ) -> HistoryItemDecorator {
+    let ocrSource: (imageData: Data?, fileURL: URL?) = {
+      guard itemHasImage && item.title.isEmpty else { return (nil, nil) }
+      let data = item.imageData
+      let url = (data == nil && itemIsUniversal) ? item.fileURLs.first : nil
+      return (data, url)
+    }()
+
+    var replacedPinnedItem: HistoryItemDecorator?
+    let storedItem: HistoryItem
+    let finalHasImage: Bool
+    let finalIsUniversal: Bool
+
+    if let existingHistoryItem = findSimilarItem(item, hasImage: itemHasImage),
+       isModified(item) == nil {
+      // Update the existing item in-place without faulting its `contents` onto `mainContext`.
+      existingHistoryItem.lastCopiedAt = item.lastCopiedAt
+      existingHistoryItem.numberOfCopies += item.numberOfCopies
+      try? Storage.shared.context.save()
+
+      logger.info("Updating duplicate item in place '\(existingHistoryItem.title)'")
+      if let existingDecorator = firstStoredItem(where: { $0.item == existingHistoryItem }) {
+        finalHasImage = existingDecorator.hasImage
+        finalIsUniversal = existingDecorator.isUniversalClipboard
+        cleanup(existingDecorator)
+        allUnpinnedItems.removeAll { $0 == existingDecorator }
+        if existingDecorator.isPinned {
+          replacedPinnedItem = existingDecorator
+        }
+      } else {
+        finalHasImage = itemHasImage
+        finalIsUniversal = itemIsUniversal
+      }
+      storedItem = existingHistoryItem
+    } else {
+      if let modifiedExisting = isModified(item) {
+        item.firstCopiedAt = modifiedExisting.firstCopiedAt
+        item.numberOfCopies += modifiedExisting.numberOfCopies
+        item.pin = modifiedExisting.pin
+        if let existingDecorator = firstStoredItem(where: { $0.item == modifiedExisting }) {
+          cleanup(existingDecorator)
+          allUnpinnedItems.removeAll { $0 == existingDecorator }
+          if existingDecorator.isPinned {
+            replacedPinnedItem = existingDecorator
+          }
+        }
+        deleteFromStorage(modifiedExisting)
+        try? Storage.shared.context.save()
+      } else {
+        let notifyTitle = item.title
+        Task {
+          Notifier.notify(body: notifyTitle, sound: .write)
+        }
+      }
+
+      storedItem = (try? Storage.shared.insertDetachedAndRefetch(item)) ?? item
+      finalHasImage = itemHasImage
+      finalIsUniversal = itemIsUniversal
+
+      if itemHasImage && storedItem.title.isEmpty {
+        storedItem.startImageOCRIfNeeded(imageData: ocrSource.imageData, fileURL: ocrSource.fileURL)
+      }
+    }
+
+    limitHistorySize(to: storedItem.pin == nil ? Defaults[.size] - 1 : Defaults[.size])
+
+    sessionLog[Clipboard.shared.changeCount] = storedItem
+
+    let itemDecorator: HistoryItemDecorator
+    if let pin = storedItem.pin {
+      itemDecorator = HistoryItemDecorator(
+        storedItem,
+        shortcuts: KeyShortcut.create(character: pin),
+        hasImage: finalHasImage,
+        isUniversalClipboard: finalIsUniversal
+      )
+      if let replacedPinnedItem {
+        pinManager.replace(replacedPinnedItem, with: itemDecorator)
+      } else {
+        pinManager.add(itemDecorator)
+      }
+    } else {
+      itemDecorator = HistoryItemDecorator(
+        storedItem,
+        hasImage: finalHasImage,
+        isUniversalClipboard: finalIsUniversal
+      )
       insertUnpinned(itemDecorator)
     }
 
@@ -506,12 +644,36 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   }
 
   @MainActor
-  private func findSimilarItem(_ item: HistoryItem) -> HistoryItem? {
-    if let duplicate = firstStoredItem(where: { $0.item != item && $0.item.supersedes(item) }) {
+  private func findSimilarItem(_ item: HistoryItem, hasImage: Bool) -> HistoryItem? {
+    if let modified = isModified(item) {
+      return modified
+    }
+
+    let candidates = allPinnedItems + allUnpinnedItems
+    let matchesInDetachedContext: (HistoryItemDecorator) -> Bool = { decorator in
+      guard decorator.item != item else { return false }
+      guard decorator.hasImage == hasImage else { return false }
+      return Storage.shared.withDetachedItem(decorator.item) { detachedExisting in
+        detachedExisting.supersedes(item)
+      }
+    }
+
+    // Check matching titles, pinned items (which may have custom aliases), and untitled image items first.
+    if let duplicate = candidates.first(where: {
+      ($0.item.title == item.title || $0.isPinned || $0.item.title.isEmpty) && matchesInDetachedContext($0)
+    }) {
       return duplicate.item
     }
 
-    return isModified(item)
+    // For non-image items, also check unpinned items that may have manually edited aliases.
+    if !hasImage,
+       let duplicate = candidates.first(where: {
+         $0.item.title != item.title && !$0.isPinned && !$0.item.title.isEmpty && matchesInDetachedContext($0)
+       }) {
+      return duplicate.item
+    }
+
+    return nil
   }
 
   private func isModified(_ item: HistoryItem) -> HistoryItem? {
@@ -566,8 +728,9 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
 
   @MainActor
   private func updateTitlesForSpecialSymbols() {
-    for item in items where item.item.imageData == nil {
-      updateTitle(item: item, title: item.item.generateTitle())
+    for item in items where !item.hasImage {
+      let newTitle = Storage.shared.withDetachedItem(item.item) { $0.generateTitleSync().title }
+      updateTitle(item: item, title: newTitle)
     }
   }
 

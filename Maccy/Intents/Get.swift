@@ -55,13 +55,15 @@ struct Get: AppIntent, CustomIntentMigratedAppIntent {
         throw AppIntentError.notFound
       }
 
-      return ItemContents(
-        text: item.text,
-        html: item.htmlData,
-        file: item.fileURLs.first,
-        image: item.imageData,
-        rtf: item.rtfData
-      )
+      return Storage.shared.withDetachedItem(item) { detachedItem in
+        ItemContents(
+          text: detachedItem.text,
+          html: detachedItem.htmlData,
+          file: detachedItem.fileURLs.first,
+          image: detachedItem.imageData,
+          rtf: detachedItem.rtfData
+        )
+      }
     }
 
     let intentItem = HistoryItemAppEntity()

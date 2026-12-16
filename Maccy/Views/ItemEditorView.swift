@@ -215,6 +215,8 @@ struct ItemEditorView: View {
         HistoryItemContent(type: stringType, value: data)
       )
     }
+    try? Storage.shared.context.save()
+    item.invalidateContentCache()
   }
 
   private func saveChanges() {

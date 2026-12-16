@@ -434,6 +434,40 @@ extension SharedStateTests {
       try assertStorageCounts(items: 1, contents: 1)
     }
 
+    @Test("Compresses large uncompressed TIFF contents to PNG")
+    func compressesLargeTIFFToPNG() throws {
+      let rep = try #require(NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: 400,
+        pixelsHigh: 400,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+      ))
+      let tiffData = try #require(rep.tiffRepresentation)
+      #expect(tiffData.count >= 65_536)
+      #expect(NSImage.pixelSize(from: tiffData) == NSSize(width: 400, height: 400))
+
+      let pngData = try #require(NSImage.compressTIFFToPNG(tiffData))
+      #expect(pngData.count < tiffData.count)
+      #expect(NSImage.pixelSize(from: pngData) == NSSize(width: 400, height: 400))
+
+      let item = HistoryItem()
+      Storage.shared.context.insert(item)
+      item.contents = [
+        HistoryItemContent(type: NSPasteboard.PasteboardType.tiff.rawValue, value: tiffData)
+      ]
+      try Storage.shared.context.save()
+
+      #expect(try Storage.shared.compressLargeTIFFContents() == 1)
+      #expect(item.contents.map(\.type) == [NSPasteboard.PasteboardType.png.rawValue])
+      #expect((item.contents.first?.value?.count ?? Int.max) < tiffData.count)
+    }
+
     private func assertStorageCounts(
       items: Int,
       contents: Int,

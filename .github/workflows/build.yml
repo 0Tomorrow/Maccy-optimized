@@ -1,0 +1,65 @@
+name: Build Optimized Maccy
+
+on:
+  push:
+    branches: [optimize-memory]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Resolve Swift Packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project Maccy.xcodeproj \
+            -scheme Maccy
+
+      - name: Run Unit Tests
+        run: |
+          xcodebuild test \
+            -project Maccy.xcodeproj \
+            -scheme Maccy \
+            -destination 'platform=macOS,arch=arm64' \
+            -only-testing:MaccyTests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Build Release App (arm64)
+        run: |
+          xcodebuild build \
+            -project Maccy.xcodeproj \
+            -scheme Maccy \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            ENABLE_HARDENED_RUNTIME=NO
+
+          APP_PATH="build/Build/Products/Release/Maccy.app"
+          codesign --force --deep --sign - --entitlements Maccy/Maccy.entitlements "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" Maccy-optimized.app.zip
+          ls -lh Maccy-optimized.app.zip
+
+      - name: Upload Maccy-optimized.app.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Maccy-optimized
+          path: Maccy-optimized.app.zip
+          retention-days: 14

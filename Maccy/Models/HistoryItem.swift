@@ -98,24 +98,35 @@ class HistoryItem {
         !Self.transientTypes.contains(content.type)
       }
       .allSatisfy { content in
-        contents.contains(where: { $0.type == content.type && $0.value == content.value })
+        contents.contains(where: {
+          $0.type == content.type &&
+          $0.value?.count == content.value?.count &&
+          $0.value == content.value
+        })
       }
+  }
+
+  /// Checks whether any content represents an image without decoding a bitmap.
+  var hasImageContent: Bool {
+    if contents.contains(where: { Self.imageTypes.contains(NSPasteboard.PasteboardType($0.type)) }) {
+      return true
+    }
+    return universalClipboardImage
   }
 
   @MainActor
   func generateTitle() -> String {
+    let result = generateTitleSync()
+    startImageOCRIfNeeded(imageData: result.ocrImageData, fileURL: result.ocrFileURL)
+    return result.title
+  }
+
+  @MainActor
+  func generateTitleSync() -> (title: String, ocrImageData: Data?, ocrFileURL: URL?) {
     let pasteboardImageData = contentData(Self.imageTypes)
     let universalClipboardImageURL = universalClipboardImage ? fileURLs.first : nil
     guard pasteboardImageData == nil && universalClipboardImageURL == nil else {
-      Task {
-        if let recognizedText = await Self.recognizeText(
-          imageData: pasteboardImageData,
-          fileURL: universalClipboardImageURL
-        ) {
-          self.title = recognizedText
-        }
-      }
-      return ""
+      return ("", pasteboardImageData, universalClipboardImageURL)
     }
 
     // 1k characters is trade-off for performance
@@ -137,7 +148,23 @@ class HistoryItem {
       title = title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    return title
+    return (title, nil, nil)
+  }
+
+  @MainActor
+  func startImageOCRIfNeeded(imageData: Data?, fileURL: URL?) {
+    guard imageData != nil || fileURL != nil else {
+      return
+    }
+    Task {
+      if let recognizedText = await Self.recognizeText(
+        imageData: imageData,
+        fileURL: fileURL
+      ) {
+        self.title = recognizedText
+        try? self.modelContext?.save()
+      }
+    }
   }
 
   var previewableText: String {

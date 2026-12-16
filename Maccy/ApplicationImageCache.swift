@@ -7,7 +7,11 @@ class ApplicationImageCache {
   private var cache: [String: ApplicationImage] = [:]
 
   func getImage(item: HistoryItem) -> ApplicationImage {
-    guard let bundleIdentifier = bundleIdentifier(for: item) else {
+    getImage(item: item, isUniversalClipboard: item.universalClipboard)
+  }
+
+  func getImage(item: HistoryItem, isUniversalClipboard: Bool) -> ApplicationImage {
+    guard let bundleIdentifier = bundleIdentifier(for: item, isUniversalClipboard: isUniversalClipboard) else {
       return fallback
     }
 
@@ -21,8 +25,8 @@ class ApplicationImageCache {
     return image
   }
 
-  private func bundleIdentifier(for item: HistoryItem) -> String? {
-    if item.universalClipboard {
+  private func bundleIdentifier(for item: HistoryItem, isUniversalClipboard: Bool) -> String? {
+    if isUniversalClipboard {
       return universalClipboardIdentifier
     }
 
