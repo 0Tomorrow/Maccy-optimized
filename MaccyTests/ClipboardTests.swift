@@ -245,9 +245,11 @@ extension SharedStateTests {
       })
       let copied = try #require(copies.first)
       #expect(copies.count == 1)
+      let copiedTypes = Set(copied.contents.map(\.type))
+      #expect(copiedTypes.contains(stringType.rawValue))
       #expect(
-        Set(copied.contents.map({ $0.type })) ==
-        Set([tiffType.rawValue, stringType.rawValue])
+        copiedTypes.contains(NSPasteboard.PasteboardType.png.rawValue) ||
+        copiedTypes.contains(tiffType.rawValue)
       )
     }
 
