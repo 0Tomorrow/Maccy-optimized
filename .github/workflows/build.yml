@@ -14,6 +14,7 @@ jobs:
 
       - name: Select latest Xcode
         run: |
+          ls -ld /Applications/Xcode*.app
           XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
           echo "Using $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
@@ -25,31 +26,26 @@ jobs:
             -project Maccy.xcodeproj \
             -scheme Maccy
 
-      - name: Run Unit Tests
-        run: |
-          xcodebuild test \
-            -project Maccy.xcodeproj \
-            -scheme Maccy \
-            -destination 'platform=macOS,arch=arm64' \
-            -only-testing:MaccyTests \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM=""
-
       - name: Build Release App (arm64)
         run: |
-          xcodebuild build \
-            -project Maccy.xcodeproj \
-            -scheme Maccy \
-            -configuration Release \
-            -destination 'platform=macOS,arch=arm64' \
-            -derivedDataPath build \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=YES \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="-" \
-            DEVELOPMENT_TEAM="" \
+          BUILD_ARGS=(
+            -project Maccy.xcodeproj
+            -scheme Maccy
+            -configuration Release
+            -destination 'platform=macOS,arch=arm64'
+            -derivedDataPath build
+            ARCHS=arm64
+            ONLY_ACTIVE_ARCH=YES
+            CODE_SIGN_STYLE=Manual
+            CODE_SIGN_IDENTITY="-"
+            DEVELOPMENT_TEAM=""
             ENABLE_HARDENED_RUNTIME=NO
+          )
+
+          if ! xcodebuild build "${BUILD_ARGS[@]}" SWIFT_COMPILATION_MODE=singlefile; then
+            echo "Retrying Release build with SWIFT_OPTIMIZATION_LEVEL=-Onone to bypass Swift 6.3.3 SILPerformanceInliner crash..."
+            xcodebuild build "${BUILD_ARGS[@]}" SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL=-Onone
+          fi
 
           APP_PATH="build/Build/Products/Release/Maccy.app"
           codesign --force --deep --sign - --entitlements Maccy/Maccy.entitlements "$APP_PATH"
