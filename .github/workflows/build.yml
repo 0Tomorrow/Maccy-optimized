@@ -26,6 +26,17 @@ jobs:
             -project Maccy.xcodeproj \
             -scheme Maccy
 
+      - name: Run Unit Tests
+        run: |
+          xcodebuild test \
+            -project Maccy.xcodeproj \
+            -scheme Maccy \
+            -destination 'platform=macOS,arch=arm64' \
+            -only-testing:MaccyTests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
       - name: Build Release App (arm64)
         run: |
           BUILD_ARGS=(

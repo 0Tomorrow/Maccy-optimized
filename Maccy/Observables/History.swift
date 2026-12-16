@@ -658,9 +658,12 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
       }
     }
 
-    // Check matching titles, pinned items (which may have custom aliases), and untitled image items first.
+    // Check matching titles, pinned items (which may have custom aliases), and image items
+    // (newly copied images have an empty title before async OCR finishes, whereas existing
+    // history items already have their OCR-recognized title).
     if let duplicate = candidates.first(where: {
-      ($0.item.title == item.title || $0.isPinned || $0.item.title.isEmpty) && matchesInDetachedContext($0)
+      ($0.item.title == item.title || $0.isPinned || $0.item.title.isEmpty || (hasImage && item.title.isEmpty)) &&
+      matchesInDetachedContext($0)
     }) {
       return duplicate.item
     }

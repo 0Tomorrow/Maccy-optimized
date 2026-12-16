@@ -468,6 +468,40 @@ extension SharedStateTests {
       #expect((item.contents.first?.value?.count ?? Int.max) < tiffData.count)
     }
 
+    @Test("Deduplicates OCR-titled image when identical untitled image is copied")
+    func deduplicatesOCRTitledImage() throws {
+      let rep = try #require(NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: 64,
+        pixelsHigh: 64,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+      ))
+      let pngData = try #require(rep.representation(using: .png, properties: [:]))
+
+      let first = HistoryItem(contents: [
+        HistoryItemContent(type: NSPasteboard.PasteboardType.png.rawValue, value: pngData)
+      ])
+      first.title = "OCR recognized text"
+      history.add(first)
+      #expect(history.items.count == 1)
+
+      let second = HistoryItem(contents: [
+        HistoryItemContent(type: NSPasteboard.PasteboardType.png.rawValue, value: pngData)
+      ])
+      second.title = ""
+      history.add(second)
+
+      #expect(history.items.count == 1)
+      #expect(history.items.first?.item.numberOfCopies == 2)
+      #expect(history.items.first?.title == "OCR recognized text")
+    }
+
     private func assertStorageCounts(
       items: Int,
       contents: Int,

@@ -94,6 +94,18 @@ class Clipboard {
         contents = clearFormatting(contents)
       }
 
+      // Restore `public.tiff` on demand when pasting compressed images so apps that
+      // inspect `NSPasteboardItem.types` for TIFF (e.g. Qt/WeChat/AppKit) always accept it.
+      let hasTIFF = contents.contains { $0.type == NSPasteboard.PasteboardType.tiff.rawValue }
+      if !hasTIFF,
+         let compressedImageData = contents.first(where: {
+           let type = NSPasteboard.PasteboardType($0.type)
+           return type == .png || type == .jpeg || type == .heic
+         })?.value,
+         let tiffData = NSImage.decompressToTIFF(compressedImageData) {
+        pasteboard.setData(tiffData, forType: .tiff)
+      }
+
       for content in contents {
         guard content.type != NSPasteboard.PasteboardType.fileURL.rawValue else { continue }
         pasteboard.setData(content.value, forType: NSPasteboard.PasteboardType(content.type))

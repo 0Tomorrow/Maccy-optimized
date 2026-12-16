@@ -199,6 +199,28 @@ extension SharedStateTests {
       #expect(pasteboard.string(forType: .source) == NSPasteboard.PasteboardType.fromMaccy.rawValue)
     }
 
+    @Test("Restores TIFF on paste for PNG-only image items")
+    func restoresTIFFOnPasteForPNGOnlyImageItems() throws {
+      let tiffData = try #require(image.tiffRepresentation)
+      let pngData = try #require(NSImage.compressTIFFToPNG(tiffData, minSizeBytes: 0))
+      let expectedSize = NSImage.pixelSize(from: pngData)
+
+      let item = HistoryItem()
+      Storage.shared.context.insert(item)
+      item.contents = [
+        HistoryItemContent(type: NSPasteboard.PasteboardType.png.rawValue, value: pngData)
+      ]
+      item.application = "com.foo.bar"
+      clipboard.copy(item)
+
+      let pasteItem = try #require(pasteboard.pasteboardItems?.first)
+      #expect(pasteItem.types.contains(.png))
+      #expect(pasteItem.types.contains(.tiff))
+      let restoredTIFF = try #require(pasteItem.data(forType: .tiff))
+      #expect(NSImage.pixelSize(from: restoredTIFF) == expectedSize)
+      #expect(pasteItem.data(forType: .png) == pngData)
+    }
+
     @Test("Copy without formatting")
     func copyWithoutFormatting() {
       let contents = [

@@ -56,13 +56,48 @@ extension NSImage {
         return nil
       }
 
-      CGImageDestinationAddImage(destination, cgImage, nil)
+      var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+      properties.removeValue(forKey: kCGImagePropertyTIFFDictionary)
+      CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
       guard CGImageDestinationFinalize(destination) else {
         return nil
       }
 
       let pngData = destinationData as Data
       return pngData.count < data.count ? pngData : nil
+    }
+  }
+
+  /// Transcodes a compressed image payload (PNG/JPEG/HEIC) to uncompressed TIFF on demand
+  /// when writing back to the system pasteboard, preserving compatibility with apps that
+  /// require `public.tiff` directly on `NSPasteboardItem` (e.g. Qt/WeChat/AppKit).
+  nonisolated static func decompressToTIFF(_ data: Data) -> Data? {
+    autoreleasepool {
+      guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        return nil
+      }
+
+      let destinationData = NSMutableData()
+      guard let destination = CGImageDestinationCreateWithData(
+        destinationData,
+        UTType.tiff.identifier as CFString,
+        1,
+        nil
+      ) else {
+        return nil
+      }
+
+      var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+      properties[kCGImagePropertyTIFFDictionary] = [
+        kCGImagePropertyTIFFCompression: 1
+      ]
+      CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+      guard CGImageDestinationFinalize(destination) else {
+        return nil
+      }
+
+      return destinationData as Data
     }
   }
 
